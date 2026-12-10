@@ -38,6 +38,14 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! On NVIDIA the translation of a graphics program adds a user-data dword
+//! the host sets to 0 (`USER_ZERO`) to the row of every other user-data read,
+//! as NVIDIA's drivers can return an older draw's root constants for a read at
+//! a row they know. A replacement that reads user data does the same: its
+//! `<hash>.<stage>.zero` names the dword it reads that zero at, where
+//! [`apply`] puts it ([`with_zero`]). One without, for a translation with the
+//! dword, is refused (issue #109: objects drawn black, trees swapping models).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -168,6 +176,9 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// The user-data dword its `.zero` file names, where it reads the host's
+    /// zero (`USER_ZERO`).
+    zero: Option<u32>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -250,6 +261,9 @@ const RETIRED: &[&str] = &[
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
+    // Issue #109: the foliage pixel programs written with those mesh programs (trees swapping models).
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -268,6 +282,8 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (zeros, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "zero"));
     for path in paths {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
             tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
@@ -334,12 +350,34 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    for path in zeros {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if retired(name) {
+            continue;
+        }
+        let declared = key(name, ".zero")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.zero".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!("a zero declaration with no usable {}.{}.dxil beside it", key.0, key.1));
+                }
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("unreadable: {e}"))?;
+                files.get_mut(&key).expect("checked above").zero = Some(zero_index(&text)?);
+                Ok(())
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement zero declaration refused: {why}");
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_zero = files.values().filter(|f| f.zero.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -488,6 +526,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        zero: None,
     };
     Ok(((hash, stage), file))
 }
@@ -638,12 +677,62 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// The user-data dwords a replacement's root constants can reach (a root
+/// signature holds 64 dwords).
+const ZERO_INDEX_LIMIT: u32 = 64;
+
+/// The dword a `.zero` file names: one decimal user-data index, below
+/// [`ZERO_INDEX_LIMIT`] (`#` begins a comment).
+fn zero_index(text: &str) -> Result<u32, String> {
+    let mut words = text.lines().flat_map(|l| l.split('#').next().unwrap_or_default().split_whitespace());
+    let (Some(word), None) = (words.next(), words.next()) else {
+        return Err("not one decimal user-data dword".to_owned());
+    };
+    match word.parse::<u32>() {
+        Ok(index) if index < ZERO_INDEX_LIMIT => Ok(index),
+        Ok(index) => Err(format!("user-data dword {index}, not below {ZERO_INDEX_LIMIT}")),
+        Err(_) => Err(format!("`{word}`, not a decimal user-data dword")),
+    }
+}
+
+/// `host` with the host's zero (`USER_ZERO`) at user-data dword `zero`, the
+/// replacement's `.zero` declaration, in place of the translation's. Without
+/// one, a replacement that reads user data (`reads_user_data`) is refused when
+/// the translation has the dword: it reads at rows the driver knows, which on
+/// NVIDIA can return an older draw's values (`USER_ZERO` says why).
+fn with_zero(host: &HostShader, zero: Option<u32>, reads_user_data: bool) -> Result<HostShader, String> {
+    let root = RootType::Other(USER_ZERO);
+    let Some(index) = zero else {
+        if reads_user_data && host.user_data.iter().any(|u| u.root == root) {
+            return Err("it reads user data at rows the driver knows, which on NVIDIA can return an older draw's \
+                        values; the translation adds the host's zero to them (USER_ZERO), and a .zero file names the \
+                        dword the replacement reads that zero at"
+                .to_owned());
+        }
+        return Ok(host.clone());
+    };
+    let mut with = host.clone();
+    with.user_data.retain(|u| u.root != root);
+    if let Some(u) = with.user_data.iter().find(|u| u.index == index) {
+        return Err(format!(
+            "it reads the host's zero at user-data dword {index}, which is the translation's {}/{:?}/{}",
+            u.slot, u.root, u.dword
+        ));
+    }
+    with.user_data.push(UserData { index, slot: 0, root, dword: 0 });
+    with.user_data.sort_by_key(|u| u.index);
+    Ok(with)
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let reads_user_data =
+        file.bindings.iter().any(|b| b.kind == 2 && b.space == USER_DATA_SPACE && (b.lower..=b.upper).contains(&0));
+    let with = with_views(host, &file.views).and_then(|with| with_zero(&with, file.zero, reads_user_data));
+    let with = match with {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -709,6 +798,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        zero = %file.zero.map_or_else(|| "not read".to_owned(), |i| format!("user-data dword {i}")),
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
@@ -881,12 +971,64 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{ReplacementHash, USER_ZERO, UserData, key, retired, with_zero, zero_index};
+    use larp_shader::emit::HostShader;
+    use larp_shader::{HwStage, RootType};
+
+    fn translation(user_data: &[(u32, RootType)]) -> HostShader {
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: user_data.iter().map(|&(index, root)| UserData { index, slot: 0, root, dword: 0 }).collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zero_files_name_one_dword() {
+        assert_eq!(zero_index("# where the zero is read\n16\n"), Ok(16));
+        assert_eq!(zero_index("12 # dword 12"), Ok(12));
+        assert!(zero_index("").is_err());
+        assert!(zero_index("12 16").is_err());
+        assert!(zero_index("0x10").is_err());
+        assert!(zero_index("64").is_err());
+    }
+
+    #[test]
+    fn replacements_read_the_host_zero_where_they_declare_it() {
+        let zero = RootType::Other(USER_ZERO);
+        let t = translation(&[(8, RootType::Table), (9, RootType::Table), (13, RootType::Constants), (14, zero)]);
+        // Moved from the translation's dword to the declared one, the root constants growing to cover it.
+        let with = with_zero(&t, Some(16), true).unwrap();
+        let zeros: Vec<u32> = with.user_data.iter().filter(|u| u.root == zero).map(|u| u.index).collect();
+        assert_eq!(zeros, [16]);
+        assert_eq!(with.user_data_dwords(), 20);
+        // A dword the translation fills otherwise is refused.
+        assert!(with_zero(&t, Some(13), true).is_err());
+        // Without a declaration: refused when the translation offsets its reads, unless nothing is read.
+        assert!(with_zero(&t, None, true).is_err());
+        assert_eq!(with_zero(&t, None, false).unwrap(), t);
+        // A translation without the dword (not NVIDIA, or a compute program) gets it where declared.
+        let plain = translation(&[(8, RootType::Table)]);
+        assert_eq!(with_zero(&plain, None, true).unwrap(), plain);
+        assert_eq!(with_zero(&plain, Some(12), true).unwrap().user_data.last().unwrap().root, zero);
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("64ea0f3428db6a24.pixel.zero"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));

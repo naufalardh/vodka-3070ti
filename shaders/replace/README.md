@@ -66,9 +66,28 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
+| `Other(266)` | 0 (`USER_ZERO`): added to the row of every other user-data read (below) |
 
 A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
+
+#### Graphics programs: rows offset by the host's zero (`.zero`)
+
+On NVIDIA (drivers 566 to 621 at least), a pixel program of a mesh-shader pipeline can read an older draw's
+root constants when it reads them at a row the driver knows: objects drawn black or flashing, trees swapping
+models (issue #109, LarpCity #2811). The translation of a vertex, pixel or mesh program therefore adds the
+`Other(266)` dword, which the host sets to 0, to the row of every other user-data read. A replacement that
+reads user data does the same, and names the dword it reads the zero at in `<hash>.<stage>.zero` (one
+decimal dword, `#` begins a comment). The layer puts the zero there in place of the translation's
+(`shader_replace::with_zero`), so pick one the translation does not fill: the interface's `N`, with
+`ud[N / 4 + 1]` declared. A replacement without a `.zero` is refused for a translation with the dword, and the
+translation runs.
+
+```hlsl
+cbuffer UserData : register(b0, space0) { uint4 ud[5]; }   // N = 16; the .zero file says 16
+#define UD(row) ud[(row) + ud[4].x]
+const uint tabA = UD(2).x;                                  // not ud[2].x
+```
 
 ### Descriptors: the heaps, directly indexed
 
@@ -259,8 +278,8 @@ converted by hand, as `6d7fe7745ab9c6d8`'s was.
 
 ## Compiling
 
-The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
-and `.interface` files there (`apps/larp/build.rs`, which says when a file is compiled and with which
+The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations,
+`.interface` and `.zero` files there (`apps/larp/build.rs`, which says when a file is compiled and with which
 dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
@@ -278,11 +297,13 @@ log line.
   name of vkd3d-proton's dumps), `digest` kept or set, `structure_views` declared (`t<248+k>=<root
   parameter>/<dword>`, `+positions(u<248+k>,u254)` for one declared with positions),
   `positions` (whether the container reads the pool), `heap_structures` (a `heap` line), and the interface with
-  them.
+  them, and `zero` (the user-data dword of the `.zero` file).
 - `shader does not translate: its replacement's interface is made from the console layout and its .interface
   file`, with that interface, before `shader replaced`, for a program that does not translate.
 - `shader replacement refused: it binds <binding>, which the host does not declare` at the program's first
-  use, or `it declares structure view k at ..., the translation at ...`: the translation runs instead.
+  use, or `it declares structure view k at ..., the translation at ...`, or `it reads user data at rows the
+  driver knows` (a graphics replacement without a `.zero` on NVIDIA) or `it reads the host's zero at user-data
+  dword d, which is the translation's ...`: the translation runs instead.
 - Diagnostics report: in `host ray tracing, query programs per frame`, per program
   with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
   to the empty one, and its dispatches dropped before the host side was ready.

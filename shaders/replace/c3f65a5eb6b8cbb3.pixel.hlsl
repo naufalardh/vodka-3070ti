@@ -88,7 +88,11 @@
 //   multiply and an add.
 // - What the items are (lights, volumes, decals) and what the two tests stand for is not read here.
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
+cbuffer UserData : register(b0, space0) { uint4 ud[4]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
+// The host's zero (user-data dword 12, named by the `.zero` file beside each program using this), added to
+// the row of every other user-data read as the translation does on NVIDIA (`USER_ZERO`): there a read at a
+// row the driver knows can return an older draw's root constants (objects drawn black, trees swapping, #109).
+#define UD(row) ud[(row) + ud[3].x]
 
 ByteAddressBuffer _27 : register(t252, space1);   // the tables' lists of view slots
 ByteAddressBuffer _31 : register(t253, space1);   // per slot, the raw view's shift
@@ -126,7 +130,7 @@ float2 spvUnpackHalf2x16(uint value)
 
 void frag_main()
 {
-    uint4 _54 = ud[2];
+    uint4 _54 = UD(2);
     uint _55 = _54.y;
     uint _57 = uint(gl_FragCoord.y);
     uint _58 = uint(gl_FragCoord.x);
