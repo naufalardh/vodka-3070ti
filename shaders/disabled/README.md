@@ -13,3 +13,8 @@ meshlet is chosen from the vertex-side index `subV`, but the triangle side index
 triangle list with `localP`/`subP`, and strides use each meshlet's own counts instead of the pack
 counts. Triangles then join vertices of the wrong meshlet. Fix that, verify against the translated
 shader (LARP_SHADER_SAVE) at the gas station with plants, and only then move a file back to `../replace/`.
+
+Since issue #109 the foliage pixel shaders written with `adc5c689b0552cc2` and `89a622617919c92a` are disabled
+as well (`64ea0f3428db6a24`, `6539386abadf88c7`, both `prop_foliage_gbuffer.hlsli`): they ran beside the
+translated mesh shaders and are suspected in trees swapping models. They already read user data at rows
+offset by the host's zero (`../replace/README.md`, `.zero`); bring them back together with their mesh shaders.

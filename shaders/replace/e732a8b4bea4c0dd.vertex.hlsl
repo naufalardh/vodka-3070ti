@@ -18,8 +18,12 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[3];
+    uint4 ud[4];
 };
+// The host's zero (user-data dword 12, named by the `.zero` file beside each program using this), added to
+// the row of every other user-data read as the translation does on NVIDIA (`USER_ZERO`): there a read at a
+// row the driver knows can return an older draw's root constants (objects drawn black, trees swapping, #109).
+#define UD(row) ud[(row) + ud[3].x]
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
@@ -62,7 +66,7 @@ static const float2 TILE_CORNERS[6] = {
 
 VSOutput main(uint vid : SV_VertexID, uint instId : SV_InstanceID)
 {
-    const uint tabB = ud[2].y;
+    const uint tabB = UD(2).y;
 
     // Tile coordinate list: Buffer<float4> at table B + 0x20 (dword 8, slot_view (1,1)).
     Buffer<float4> tileList = ResourceDescriptorHeap[min(table_word(tabB, 32u), NULL_VIEW_SLOT)];

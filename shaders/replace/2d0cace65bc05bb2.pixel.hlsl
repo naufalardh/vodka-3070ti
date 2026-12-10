@@ -15,8 +15,12 @@
 
 cbuffer UserData : register(b0, space0)
 {
-    uint4 ud[4];
+    uint4 ud[5];
 };
+// The host's zero (user-data dword 16, named by the `.zero` file beside each program using this), added to
+// the row of every other user-data read as the translation does on NVIDIA (`USER_ZERO`): there a read at a
+// row the driver knows can return an older draw's root constants (objects drawn black, trees swapping, #109).
+#define UD(row) ud[(row) + ud[4].x]
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -56,9 +60,9 @@ struct PSIn
 
 uint2 main(PSIn inp) : SV_Target0
 {
-    const uint tab0        = ud[2].x;
-    const uint flagBits    = ud[2].z;
-    const uint hairInstIdx = ud[3].y;
+    const uint tab0        = UD(2).x;
+    const uint flagBits    = UD(2).z;
+    const uint hairInstIdx = UD(3).y;
 
     uint px = uint(inp.pos.x);
     uint py = uint(inp.pos.y);
