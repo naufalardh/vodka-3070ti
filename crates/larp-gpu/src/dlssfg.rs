@@ -254,6 +254,14 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((version, shown)) => {
+                format!("Intel XeSS {version} {shown}x generates (chosen at startup); these entries count in a run without it.")
+            }
+            None => "Intel XeSS frame generation is on (chosen at startup), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -584,7 +592,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
+    if generated_each() == 0 && !crate::xefg::presents() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -635,7 +643,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 }
 
 fn pending_input(title_list: This, inputs: Option<Inputs>) {
-    let key = title_list as usize;
+    // (The list the submission will name: with calls written down, not the
+    // title's, `crate::list::thin`.)
+    let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
     // title threw away.
@@ -669,6 +679,45 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i
+        .camera
+        .as_ref()
+        .and_then(|c| View::of(c, &i))
+        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 type M4 = [[f64; 4]; 4];
 
@@ -1233,6 +1282,10 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    if crate::xefg::presents() {
+        // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1589,6 +1642,22 @@ fn streamline_frame(
         }
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
+    // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
+    // and regaining focus immediately re-arms Streamline DLSS-G.
+    let focused = unsafe {
+        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            fg.0.is_null() || fg == hwnd
+        })
+    };
+    static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
+    let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
+    if !focused {
+        WAS_FOCUSED.store(false, Relaxed);
+    }
+    if focus_regained {
+        *earlier = None;
+    }
     let reset = inputs.reset || earlier.is_none();
     let before = earlier.unwrap_or(view);
     let [right, up, forward, position] = view.axes();
@@ -1685,7 +1754,15 @@ fn streamline_frame(
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    crate::streamline::dlssg(true, count);
+    if focus_regained {
+        crate::streamline::dlssg_rearm(count);
+        tracing::info!(
+            generated_each = count,
+            "DLSS frame generation: window focus regained; re-armed DLSS-G"
+        );
+    } else {
+        crate::streamline::dlssg(true, count);
+    }
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
@@ -1696,7 +1773,18 @@ fn streamline_frame(
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
-        crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        // After Alt-Tab re-arm (or under MFG-Unlocker), `slDLSSGGetState` can report
+        // `status == 0` with `num_frames_actually_presented == 1` even while FG is actively
+        // generating `count` frames per title present. Fall back to `count` whenever DLSS-G
+        // reports healthy (`status == 0`) and the window is focused.
+        let extra = if presented >= 2 {
+            presented - 1
+        } else if status == 0 && focused {
+            count
+        } else {
+            0
+        };
+        crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to.
         DLSS_MOST.store(most, Relaxed);
         static STATUS: AtomicU32 = AtomicU32::new(0);
@@ -1709,16 +1797,24 @@ fn streamline_frame(
         }
         static STUCK: AtomicU32 = AtomicU32::new(0);
         static TRIES: AtomicU32 = AtomicU32::new(0);
+        static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
         const SL_STUCK_AFTER: u32 = 90;
         const SL_STUCK_TRIES: u32 = 3;
-        if presented >= 2 {
+        const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+        if focus_regained || presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = None;
+        } else if !focused {
+            // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
+            // never burn retry attempts while unfocused.
+            STUCK.store(0, Relaxed);
         } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
             let stuck = STUCK.fetch_add(1, Relaxed) + 1;
             if stuck >= SL_STUCK_AFTER {
                 STUCK.store(0, Relaxed);
                 let tries = TRIES.fetch_add(1, Relaxed) + 1;
+                *held(&LAST_RETRY) = Some(Instant::now());
                 crate::streamline::dlssg(false, count);
                 tracing::warn!(
                     presents = SL_STUCK_AFTER,
@@ -1726,6 +1822,23 @@ fn streamline_frame(
                     status = format_args!("{status:#x}"),
                     "DLSS frame generation: showed one frame a present that long; switched off to be \
                      switched on again"
+                );
+            }
+        } else {
+            // Issue #67: 30-fps pause/map screens can exhaust SL_STUCK_TRIES while the window stays
+            // focused. After a cooldown, re-arm automatically so leaving the map recovers FG without
+            // needing an Alt-Tab cycle.
+            let ready_to_rearm = held(&LAST_RETRY).is_some_and(|t| t.elapsed() >= SL_RETRY_COOLDOWN);
+            if ready_to_rearm {
+                STUCK.store(0, Relaxed);
+                TRIES.store(0, Relaxed);
+                *held(&LAST_RETRY) = Some(Instant::now());
+                *earlier = None;
+                crate::streamline::dlssg_rearm(count);
+                tracing::info!(
+                    generated_each = count,
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: cooldown elapsed after stuck retries; re-armed DLSS-G"
                 );
             }
         }
