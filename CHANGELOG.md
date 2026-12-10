@@ -1,5 +1,10 @@
 # Changelog
 
+## Fork (naufalardh/vodka-3070ti) — 0.5.1 with the 0.4.15 DLSS frame generation
+
+- Merged VODKA `v0.5.1`. The 11 graphics shader replacements patched for #109 (`.zero`) stay active instead of being retired; only the foliage pixel pair is retired.
+- Reverted 0.5.0's Streamline DLSS-G overhaul (`4da4a90`): DLSS frame generation is presented and paced as in `v0.4.15` again (2 back buffers, the host's own direct queue, Reflex as set, the 0.4.15 tagging and camera inputs). `LARP_SL_BUFFERS` and `LARP_SLFG_NO_CAMERA` are gone with it. XeSS and FSR frame generation are unchanged.
+
 ## 0.5.1 — Audio Crackling & Frame-Pacing Hotfix (No Shader Recompile)
 
 Drop-in hotfix over `v0.5.0` with **zero shader-cache or PSO-cache invalidation** (all `v0.5.0` compiled shaders stay intact):
